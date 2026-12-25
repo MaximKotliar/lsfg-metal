@@ -21,7 +21,7 @@ public enum DXBCConstants {
                                             64, 65, 66, 67, 68, 75, 77, 129]
 
     /// The shader's float immediates, in program order.
-    public static func immediates(_ dxbc: Data) throws -> [Immediate] {
+    public static func immediates(_ dxbc: Data, includeMovFloats: Bool = false) throws -> [Immediate] {
         let (base, words) = try program(dxbc)
         var out: [Immediate] = []
         var pc = 2
@@ -31,7 +31,8 @@ public enum DXBCConstants {
             var length = Int((token >> 24) & 0x7F)
             if opcode == 53 { length = pc + 1 < words.count ? Int(words[pc + 1]) : 0 }   // customdata
             guard length > 0, pc + length <= words.count else { throw ParseError.malformed("DXBC instruction at dword \(pc)") }
-            if floatOpcodes.contains(opcode) {
+            let isMov = includeMovFloats && opcode == 54
+            if floatOpcodes.contains(opcode) || isMov {
                 var p = pc + 1
                 var extended = token >> 31 != 0
                 while extended, p < pc + length { extended = words[p] >> 31 != 0; p += 1 }   // extended opcode tokens
@@ -43,6 +44,12 @@ public enum DXBCConstants {
                     p = next
                 }
                 guard p == pc + length else { throw ParseError.malformed("DXBC instruction at dword \(pc) overruns") }
+                if isMov {
+                    found = found.filter { idx in
+                        let exp = (words[idx] >> 23) & 0xFF
+                        return exp >= 1 && exp <= 254
+                    }
+                }
                 out += found.map { Immediate(offset: base + 4 * $0, opcode: opcode) }
             }
             pc += length
@@ -101,8 +108,8 @@ public enum DXBCConstants {
     }
 
     /// The raw bits of each float immediate.
-    public static func values(_ dxbc: Data) throws -> [UInt32] {
-        try immediates(dxbc).map { word(dxbc, $0.offset) }
+    public static func values(_ dxbc: Data, includeMovFloats: Bool = false) throws -> [UInt32] {
+        try immediates(dxbc, includeMovFloats: includeMovFloats).map { word(dxbc, $0.offset) }
     }
 
     static func word(_ data: Data, _ offset: Int) -> UInt32 {
@@ -111,18 +118,18 @@ public enum DXBCConstants {
 
     /// Identifies the shader's structure: its program with every float immediate zeroed. Weights from another DLL
     /// apply to a baked skeleton only when this matches.
-    public static func structureHash(_ dxbc: Data) throws -> String {
+    public static func structureHash(_ dxbc: Data, includeMovFloats: Bool = false) throws -> String {
         let (base, words) = try program(dxbc)
         var zeroed = words
-        for i in try immediates(dxbc) { zeroed[(i.offset - base) / 4] = 0 }
+        for i in try immediates(dxbc, includeMovFloats: includeMovFloats) { zeroed[(i.offset - base) / 4] = 0 }
         let digest = zeroed.withUnsafeBufferPointer { SHA256.hash(data: Data(buffer: $0)) }
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     /// The shader with immediate j replaced by `sentinel(j)`, for baking.
-    public static func withSentinels(_ dxbc: Data) throws -> Data {
+    public static func withSentinels(_ dxbc: Data, includeMovFloats: Bool = false) throws -> Data {
         var out = dxbc
-        for (j, i) in try immediates(dxbc).enumerated() {
+        for (j, i) in try immediates(dxbc, includeMovFloats: includeMovFloats).enumerated() {
             var bits = sentinel(j).bitPattern
             withUnsafeBytes(of: &bits) { out.replaceSubrange(i.offset..<(i.offset + 4), with: $0) }
         }
@@ -150,10 +157,10 @@ public enum DXBCConstants {
 
     /// A baked DXBC kernel's function constants, from the user's own shader: its immediates where the slots say,
     /// converted to fp16 where the kernel takes fp16. Throws if the shader's structure isn't the baked one.
-    public static func constants(_ dxbc: Data, entry: BakedManifest.Entry) throws -> [SPIRVConstants.Constant] {
+    public static func constants(_ dxbc: Data, entry: BakedManifest.Entry, includeMovFloats: Bool = false) throws -> [SPIRVConstants.Constant] {
         guard let slots = entry.slots, slots.count == entry.constants else { throw ParseError.malformed("not a DXBC kernel") }
-        guard try structureHash(dxbc) == entry.hash else { throw ParseError.malformed("shader structure differs") }
-        let values = try values(dxbc)
+        guard try structureHash(dxbc, includeMovFloats: includeMovFloats) == entry.hash else { throw ParseError.malformed("shader structure differs") }
+        let values = try values(dxbc, includeMovFloats: includeMovFloats)
         return try slots.map { slot in
             let bits: UInt32
             if let i = slot.i {
