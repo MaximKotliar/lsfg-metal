@@ -103,6 +103,9 @@ public struct BakedManifest: Codable, Sendable {
 extension LSFGKernels {
     public static let skeletonLibraryName = "lsfg-skeleton.metallib"
     public static let manifestName = "manifest.json"
+    /// Lossless Scaling's DXBC LSFG 3.1 kernels (255..302, used when DLL has no SPIR-V like v3.3.0+).
+    public static let lsfgDXBCSkeletonLibraryName = "lsfg-dxbc-skeleton.metallib"
+    public static let lsfgDXBCManifestName = "lsfg-dxbc-manifest.json"
     /// Lossless Scaling's DXBC upscalers, baked the same way (lss-metal loads them).
     public static let dxbcSkeletonLibraryName = "dxbc-skeleton.metallib"
     public static let dxbcManifestName = "dxbc-manifest.json"
@@ -179,6 +182,71 @@ extension LSFGKernels {
         }
         if let message = failure.withLock({ $0 }) { throw LSFGError.metal(message) }
         self.init(device: device, kernels: built.withLock { $0 })
+    }
+
+    /// Builds LSFG 3.1 pipelines from the pre-baked DXBC skeleton (255..302), specialized with
+    /// float immediates (including `mov` weights) from the user's Lossless.dll.
+    public init(bakedDXBCDirectory: URL, dll: URL, ids: Set<UInt32>,
+                device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
+        guard let device else { throw LSFGError.metal("no Metal device") }
+        let manifestData = try Data(contentsOf: bakedDXBCDirectory.appending(path: Self.lsfgDXBCManifestName))
+        let manifest = try JSONDecoder().decode(BakedManifest.self, from: manifestData)
+        let library = try device.makeLibrary(URL: bakedDXBCDirectory.appending(path: Self.lsfgDXBCSkeletonLibraryName))
+        let shaders = Dictionary(uniqueKeysWithValues: try LSFGShaderLibrary(dll: dll).entries.map { ($0.resourceID, $0.shader.bytes) })
+
+        var jobs: [(id: UInt32, constants: [SPIRVConstants.Constant], group: MTLSize)] = []
+        for id in ids.sorted() {
+            guard let entry = manifest.kernels[String(id)], let dxbc = shaders[id] else {
+                throw LSFGError.metal("DXBC kernel \(id) is missing from the baked library or the DLL")
+            }
+            let constants = try DXBCConstants.constants(dxbc, entry: entry, includeMovFloats: true)
+            guard entry.group.count == 3 else {
+                throw LSFGError.metal("DXBC kernel \(id) in this Lossless.dll doesn't match the baked library")
+            }
+            jobs.append((id, constants, MTLSize(width: entry.group[0], height: entry.group[1], depth: entry.group[2])))
+        }
+
+        let jobList = jobs
+        let built = Mutex<[UInt32: Kernel]>([:])
+        let failure = Mutex<String?>(nil)
+        DispatchQueue.concurrentPerform(iterations: jobList.count) { i in
+            let job = jobList[i]
+            let values = MTLFunctionConstantValues()
+            for (k, c) in job.constants.enumerated() {
+                switch c.kind {
+                case .half: var bits = UInt16(c.bits); values.setConstantValue(&bits, type: .half, index: k)
+                case .float: var bits = c.bits; values.setConstantValue(&bits, type: .float, index: k)
+                }
+            }
+            do {
+                let fn = try library.makeFunction(name: "lsfg_\(job.id)", constantValues: values)
+                let pipeline = try device.makeComputePipelineState(function: fn)
+                built.withLock { $0[job.id] = Kernel(pipeline: pipeline, threadgroupSize: job.group) }
+            } catch {
+                failure.withLock { $0 = "DXBC kernel \(job.id): \(error)" }
+            }
+        }
+        if let message = failure.withLock({ $0 }) { throw LSFGError.metal(message) }
+        self.init(device: device, kernels: built.withLock { $0 })
+    }
+
+    /// Loads pre-baked LSFG 3.1 kernels, preferring SPIR-V when the DLL contains it and
+    /// falling back to DXBC (255..302) for Lossless.dll 3.3.0+ which dropped SPIR-V resources.
+    public static func loadBakedLSFG(bakedDirectory: URL, dll: URL, settings: LSFGSettings,
+                                     device: MTLDevice) throws -> LSFGKernels {
+        let fm = FileManager.default
+        let hasSPIRVManifest = fm.fileExists(atPath: bakedDirectory.appending(path: manifestName).path)
+        let hasDXBCManifest = fm.fileExists(atPath: bakedDirectory.appending(path: lsfgDXBCManifestName).path)
+        let lib = try LSFGShaderLibrary(dll: dll)
+        if hasSPIRVManifest && !lib.spirv.isEmpty {
+            let ids = LSFG31Shaders.allIDs(fp16: settings.fp16, performance: settings.performance)
+            return try LSFGKernels(bakedDirectory: bakedDirectory, dll: dll, ids: ids, device: device)
+        }
+        if hasDXBCManifest {
+            let ids = LSFG31Shaders.allDXBCIDs(performance: settings.performance)
+            return try LSFGKernels(bakedDXBCDirectory: bakedDirectory, dll: dll, ids: ids, device: device)
+        }
+        throw LSFGError.metal("no compatible pre-baked library found in \(bakedDirectory.path)")
     }
 }
 

@@ -1,5 +1,6 @@
 import Foundation
 import LSFGCore
+import Metal
 
 let usage = """
 usage: lsfg-metal <command> [options]
@@ -127,8 +128,13 @@ case "generate":
 
         let loadStart = Date()
         let ids = LSFG31Shaders.allIDs(fp16: settings.fp16, performance: settings.performance)
-        let kernels = try value("--baked").map { try LSFGKernels(bakedDirectory: URL(fileURLWithPath: $0), dll: resolveDLL(args), ids: ids) }
-            ?? LSFGKernels(cacheDirectory: try LSFGKernels.cacheDirectory(forDLL: resolveDLL(args)), ids: ids)
+        let dllURL = resolveDLL(args)
+        let kernels: LSFGKernels
+        if let bakedPath = value("--baked"), let dev = MTLCreateSystemDefaultDevice() {
+            kernels = try LSFGKernels.loadBakedLSFG(bakedDirectory: URL(fileURLWithPath: bakedPath), dll: dllURL, settings: settings, device: dev)
+        } else {
+            kernels = try LSFGKernels(cacheDirectory: try LSFGKernels.cacheDirectory(forDLL: dllURL), ids: ids)
+        }
         let loadTime = Date().timeIntervalSince(loadStart)
         var lsfg = try LSFG31(width: prev.width, height: prev.height, settings: settings, kernels: kernels)
         guard let queue = kernels.device.makeCommandQueue() else { fail("no command queue") }
@@ -175,14 +181,22 @@ case "bake":
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         let start = Date()
         let dll = resolveDLL(args)
-        let count = try bake(dll: dll, out: out)
-        print(String(format: "baked %d kernels into %@ in %.1fs", count, out.path, Date().timeIntervalSince(start)))
-        // --dxbc-compiler PATH --dxbc-ids 133,134,...: also Lossless Scaling's DXBC upscalers (dxbc-spirv)
-        if let c = args.firstIndex(of: "--dxbc-compiler"), c + 1 < args.count,
-           let i = args.firstIndex(of: "--dxbc-ids"), i + 1 < args.count {
-            let ids = args[i + 1].split(separator: ",").compactMap { UInt32($0) }
-            let n = try bakeDXBC(dll: dll, out: out, ids: ids, dxbcCompiler: URL(fileURLWithPath: args[c + 1]))
-            print(String(format: "baked %d DXBC kernels in %.1fs", n, Date().timeIntervalSince(start)))
+        if !(try LSFGShaderLibrary(dll: dll).spirv.isEmpty) {
+            let count = try bake(dll: dll, out: out)
+            print(String(format: "baked %d SPIR-V kernels into %@ in %.1fs", count, out.path, Date().timeIntervalSince(start)))
+        } else {
+            print("no SPIR-V shaders in \(dll.lastPathComponent); skipping SPIR-V bake")
+        }
+        // --dxbc-compiler PATH: bake DXBC LSFG 3.1 (255..302), and with --dxbc-ids also the upscalers.
+        if let c = args.firstIndex(of: "--dxbc-compiler"), c + 1 < args.count {
+            let compiler = URL(fileURLWithPath: args[c + 1])
+            let lsfgCount = try bakeLSFGDXBC(dll: dll, out: out, dxbcCompiler: compiler)
+            print(String(format: "baked %d LSFG DXBC kernels in %.1fs", lsfgCount, Date().timeIntervalSince(start)))
+            if let i = args.firstIndex(of: "--dxbc-ids"), i + 1 < args.count {
+                let ids = args[i + 1].split(separator: ",").compactMap { UInt32($0) }
+                let n = try bakeDXBC(dll: dll, out: out, ids: ids, dxbcCompiler: compiler)
+                print(String(format: "baked %d DXBC upscaler kernels in %.1fs", n, Date().timeIntervalSince(start)))
+            }
         }
     } catch {
         fail("bake failed: \(error)")

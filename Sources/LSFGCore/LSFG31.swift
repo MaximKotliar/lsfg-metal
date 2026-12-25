@@ -44,6 +44,16 @@ public enum LSFG31Shaders {
     public static func allIDs(fp16: Bool, performance: Bool) -> Set<UInt32> {
         Set(base.keys.map { id($0, fp16: fp16, performance: performance) })
     }
+
+    /// DXBC resource IDs (Lossless.dll 3.3.0+ ships only DXBC 255..302 for LSFG 3.1).
+    static func dxbcID(_ name: String, performance: Bool) -> UInt32 {
+        let shared = name == "mipmaps" || name == "generate"
+        return base[name]! + (performance && !shared ? 23 : 0)
+    }
+
+    public static func allDXBCIDs(performance: Bool) -> Set<UInt32> {
+        Set(base.keys.map { dxbcID($0, performance: performance) })
+    }
 }
 
 /// LSFG 3.1 frame generation on Metal.
@@ -217,12 +227,16 @@ public struct LSFG31 {
         let kernels: LSFGKernels
         let fp16: Bool
         let performance: Bool
+        let useDXBC: Bool
         let dummy: MTLTexture
 
         func dispatch(_ name: String, constants: [UInt32]? = nil, samplers: [MTLSamplerState],
                       inputs: [MTLTexture?], outputs: [MTLTexture], groups: (Int, Int)) {
             precondition(inputs.count <= 16 && outputs.count <= 15, "binding table overflow in \(name)")
-            let k = kernels[LSFG31Shaders.id(name, fp16: fp16, performance: performance)]
+            let kid = useDXBC
+                ? LSFG31Shaders.dxbcID(name, performance: performance)
+                : LSFG31Shaders.id(name, fp16: fp16, performance: performance)
+            let k = kernels[kid]
             if sink.recording {
                 var textures = [MTLTexture?](repeating: nil, count: 16 + outputs.count)
                 for (i, t) in inputs.enumerated() { textures[i] = t ?? dummy }
@@ -321,7 +335,10 @@ public struct LSFG31 {
     }
 
     private func encodeGraph(_ sink: Sink, fc: Int, generate: Bool) {
-        let e = Encoder(sink: sink, kernels: kernels, fp16: settings.fp16, performance: settings.performance, dummy: dummy)
+        let spirvMip = LSFG31Shaders.id("mipmaps", fp16: settings.fp16, performance: settings.performance)
+        let dxbcMip = LSFG31Shaders.dxbcID("mipmaps", performance: settings.performance)
+        let useDXBC = kernels.kernels[spirvMip] == nil && kernels.kernels[dxbcMip] != nil
+        let e = Encoder(sink: sink, kernels: kernels, fp16: settings.fp16, performance: settings.performance, useDXBC: useDXBC, dummy: dummy)
 
         // Dispatches run concurrently between barriers: independent passes (the 7 pyramid levels in
         // alpha, the gamma and delta chains at a level) overlap instead of draining the GPU after each

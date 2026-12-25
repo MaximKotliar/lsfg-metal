@@ -65,9 +65,12 @@ public func lsfg_bridge_create(_ device: UnsafeRawPointer, _ width: Int32, _ hei
         // fall back to kernels translated on this Mac if the DLL's shaders don't match them.
         let ids = LSFG31Shaders.allIDs(fp16: settings.fp16, performance: settings.performance)
         let baked = ownDirectory().appending(path: "baked")
+        let fm = FileManager.default
+        let hasBaked = fm.fileExists(atPath: baked.appending(path: LSFGKernels.manifestName).path)
+            || fm.fileExists(atPath: baked.appending(path: LSFGKernels.lsfgDXBCManifestName).path)
         let kernels: LSFGKernels
-        if FileManager.default.fileExists(atPath: baked.appending(path: LSFGKernels.manifestName).path) {
-            do { kernels = try LSFGKernels(bakedDirectory: baked, dll: dll, ids: ids, device: device) }
+        if hasBaked {
+            do { kernels = try LSFGKernels.loadBakedLSFG(bakedDirectory: baked, dll: dll, settings: settings, device: device) }
             catch { kernels = try fallbackKernels(dll: dll, ids: ids, device: device, bakedError: error) }
         } else {
             kernels = try fallbackKernels(dll: dll, ids: ids, device: device, bakedError: nil)
